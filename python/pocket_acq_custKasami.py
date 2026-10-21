@@ -547,6 +547,10 @@ if __name__ == '__main__':
                     fs, fi, max_dop=max_dop, zero_pad=opt[2]) # opt[2] '-nz'
                 
                 rows.append(('PRN', prns[i], P, dops, coffs, ix, cn0[i], dop))
+                if wm and i == 0:  # first selected PRN is the Kasami reference
+                    P_kasami, Z = check_kasami(sig, prns[i], data, fs, fi,
+                        max_dop=max_dop, zero_pad=opt[2], ix=ix)
+                    rows.append(('KASAMI', prns[i], P_kasami, dops, coffs, ix, Z, dop))
                 if opt[4]: # short output mode '-s'
                     print('%d %.0f' % (prns[i], cn0[i]))
                 else:
@@ -649,7 +653,8 @@ if __name__ == '__main__':
             export_csv(csv_path, rows, file, fs, fi, toff, T, sig)
         if not opt[4]: # short output mode '-s'
             print('TIME = %.3f s' % (time.time() - t))
-        plt.show()
+        if not opt[3]:
+            plt.show()
     
         print(Pmax)
     except KeyboardInterrupt:

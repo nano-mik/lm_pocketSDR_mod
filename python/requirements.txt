@@ -1,0 +1,10 @@
+# PocketSDR acquisition and correlation plots
+numpy
+scipy
+matplotlib
+
+# CSV-to-Excel workbook and charts
+openpyxl
+
+# Optional GUI drag-and-drop support (GUI works without this package)
+tkinterdnd2

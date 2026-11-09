@@ -23,6 +23,7 @@ except ImportError:
     ROOT_CLASS = tk.Tk
 
 BASE_DIR = Path(__file__).resolve().parent
+DEFAULT_CONFIG = BASE_DIR / 'run_pocket_acq_gui.json'
 # (flag, label, default value, enabled by default, file dialog kind)
 ARGUMENTS = (
     ('-sig', 'Signal type', 'L1CA', False, None),
@@ -114,6 +115,7 @@ class AcquisitionGUI(ROOT_CLASS):
         self.values = {flag: tk.StringVar(value=default) for flag, _, default, _, _ in ARGUMENTS}
         self.enabled = {flag: tk.BooleanVar(value=enabled) for flag, _, _, enabled, _ in ARGUMENTS}
         self._build()
+        self._load_default()
         for var in [self.script, *self.values.values()]:
             var.trace_add('write', lambda *_: self._refresh_preview())
         self._refresh_preview()
@@ -179,7 +181,8 @@ class AcquisitionGUI(ROOT_CLASS):
         self.run_button.pack(side='left')
         self.stop_button = ttk.Button(controls, text='Stop', command=self._stop, state='disabled')
         self.stop_button.pack(side='left', padx=5)
-        for label, action in (('Save parameters', self._save), ('Load parameters', self._load), ('Reset defaults', self._reset)):
+        for label, action in (('Save As...', self._save), ('Save as Default', self._save_default),
+                              ('Load...', self._load), ('Reset defaults', self._reset)):
             ttk.Button(controls, text=label, command=action).pack(side='left', padx=4)
         ttk.Label(controls, textvariable=self.status).pack(side='right')
         out_frame = ttk.LabelFrame(self, text='Output', padding=8)
@@ -235,7 +238,11 @@ class AcquisitionGUI(ROOT_CLASS):
 
     def _set_recordings(self, paths):
         self._clear_recordings()
-        self._add_recordings(paths)
+        for path in dict.fromkeys(paths):
+            source = str(Path(os.path.expanduser(path)).resolve())
+            self.recordings.append(source)
+            self.recording_list.insert('end', source)
+        self._refresh_preview()
 
     def _command(self, recording=None):
         return build_command(self.script.get(),
@@ -391,67 +398,93 @@ class AcquisitionGUI(ROOT_CLASS):
                 except ProcessLookupError:
                     pass
 
-    def _save(self):
-        path = filedialog.asksaveasfilename(defaultextension='.json', initialfile='pocket_acq_params.json',
-                                            filetypes=[('JSON files', '*.json'), ('All files', '*')])
-        if not path:
-            return
+    def _configuration(self):
+        return {'script': self.script.get(), 'recordings': list(self.recordings),
+                'values': {k: v.get() for k, v in self.values.items()},
+                'enabled': {k: v.get() for k, v in self.enabled.items()}}
+
+    def _write_config(self, path):
         target = Path(path)
-        if target.exists() and not messagebox.askyesno('Overwrite parameters?', f'Overwrite existing file?\n{target}'):
+        if target.exists() and not messagebox.askyesno('Overwrite parameters?',
+                f'Overwrite existing file?\n{target}'):
             return
-        config = {'script': self.script.get(), 'recordings': list(self.recordings),
-                  'values': {k: v.get() for k, v in self.values.items()},
-                  'enabled': {k: v.get() for k, v in self.enabled.items()}}
         try:
-            target.write_text(json.dumps(config, indent=2) + '\n', encoding='utf-8')
-            self.status.set('Parameters saved')
+            target.write_text(json.dumps(self._configuration(), indent=2) + '\n', encoding='utf-8')
+            self.status.set(f'Parameters saved: {target.name}')
         except OSError as error:
             messagebox.showerror('Save failed', str(error))
 
+    def _save(self):
+        path = filedialog.asksaveasfilename(defaultextension='.json', initialfile='pocket_acq_params.json',
+                                            filetypes=[('JSON files', '*.json'), ('All files', '*')])
+        if path:
+            self._write_config(path)
+
+    def _save_default(self):
+        self._write_config(DEFAULT_CONFIG)
+
+    def _apply_configuration(self, config):
+        if not isinstance(config, dict):
+            raise ValueError('Expected JSON object')
+        if 'values' not in config:
+            # Accept presets from the original acquisition GUI.
+            old = {'freq': '-f', 'if': '-fi', 'prn': '-prn', 'toff': '-toff',
+                   'tint': '-tint', 'sdr': '-sdr', 'csv': '-csv'}
+            for oldkey, flag in old.items():
+                if oldkey in config:
+                    value = str(config[oldkey])
+                    if flag == '-csv' and Path(value).suffix.lower() == '.csv':
+                        value = str(Path(value).parent)
+                    self.values[flag].set(value)
+            if 'script' in config: self.script.set(str(config['script']))
+            if 'wm' in config: self._set_recordings([str(config['wm'])])
+            if 'watermark_enabled' in config: self.enabled['-wm'].set(bool(config['watermark_enabled']))
+            if 'no_plot' in config: self.enabled['-np'].set(bool(config['no_plot']))
+            if 'log_enabled' in config: self.enabled['-l'].set(bool(config['log_enabled']))
+            if 'iq' in config: self.enabled['-IQ'].set(str(config['iq']) == '2')
+        else:
+            values = config['values']
+            enabled = config.get('enabled', {})
+            if not isinstance(values, dict) or not isinstance(enabled, dict):
+                raise ValueError('values and enabled must be objects')
+            sources = config.get('recordings', [config['recording']] if config.get('recording') else [])
+            if not isinstance(sources, list) or not all(isinstance(p, str) for p in sources):
+                raise ValueError('recordings must be a list of file paths')
+            for flag, value in enabled.items():
+                if flag in self.enabled and not isinstance(value, bool):
+                    raise ValueError(f'{flag} enabled must be boolean')
+            self.script.set(str(config.get('script', self.script.get())))
+            self._set_recordings(sources)
+            for flag, value in values.items():
+                if flag in self.values:
+                    value = str(value)
+                    if flag == '-csv' and Path(value).suffix.lower() == '.csv':
+                        value = str(Path(value).parent)
+                    self.values[flag].set(value)
+            for flag, value in enabled.items():
+                if flag in self.enabled:
+                    self.enabled[flag].set(value)
+        self._refresh_preview()
+        self.status.set('Parameters loaded')
+
+    def _load_file(self, path):
+        self._apply_configuration(json.loads(Path(path).read_text(encoding='utf-8')))
+
+    def _load_default(self):
+        if DEFAULT_CONFIG.is_file():
+            try:
+                self._load_file(DEFAULT_CONFIG)
+            except (OSError, ValueError, TypeError) as error:
+                messagebox.showwarning('Default parameters',
+                                       f'Could not load {DEFAULT_CONFIG}:\n{error}')
+
     def _load(self):
         path = filedialog.askopenfilename(filetypes=[('JSON files', '*.json'), ('All files', '*')])
-        if not path:
-            return
-        try:
-            config = json.loads(Path(path).read_text(encoding='utf-8'))
-            if not isinstance(config, dict):
-                raise ValueError('Expected JSON object')
-            # Accept saved presets from the previous GUI as well.
-            if 'values' not in config:
-                old = {'freq': '-f', 'if': '-fi', 'prn': '-prn', 'toff': '-toff',
-                       'tint': '-tint', 'sdr': '-sdr', 'csv': '-csv'}
-                for oldkey, flag in old.items():
-                    if oldkey in config:
-                        value = str(config[oldkey])
-                        if flag == '-csv' and Path(value).suffix.lower() == '.csv':
-                            value = str(Path(value).parent)
-                        self.values[flag].set(value)
-                if 'script' in config: self.script.set(str(config['script']))
-                if 'wm' in config: self._set_recordings([str(config['wm'])])
-                if 'watermark_enabled' in config: self.enabled['-wm'].set(bool(config['watermark_enabled']))
-                if 'no_plot' in config: self.enabled['-np'].set(bool(config['no_plot']))
-                if 'log_enabled' in config: self.enabled['-l'].set(bool(config['log_enabled']))
-                if 'iq' in config: self.enabled['-IQ'].set(str(config['iq']) == '2')
-            else:
-                self.script.set(str(config.get('script', self.script.get())))
-                sources = config.get('recordings', [config['recording']] if config.get('recording') else [])
-                if not isinstance(sources, list) or not all(isinstance(p, str) for p in sources):
-                    raise ValueError('recordings must be a list of file paths')
-                self._set_recordings(sources)
-                for flag, value in config['values'].items():
-                    if flag in self.values:
-                        value = str(value)
-                        if flag == '-csv' and Path(value).suffix.lower() == '.csv':
-                            value = str(Path(value).parent)
-                        self.values[flag].set(value)
-                for flag, value in config.get('enabled', {}).items():
-                    if flag in self.enabled:
-                        if not isinstance(value, bool): raise ValueError(f'{flag} enabled must be boolean')
-                        self.enabled[flag].set(value)
-            self._refresh_preview()
-            self.status.set('Parameters loaded')
-        except (OSError, ValueError, TypeError, json.JSONDecodeError) as error:
-            messagebox.showerror('Load failed', str(error))
+        if path:
+            try:
+                self._load_file(path)
+            except (OSError, ValueError, TypeError) as error:
+                messagebox.showerror('Load failed', str(error))
 
     def _reset(self):
         self.script.set('./pocket_acq_custKasami.py')
